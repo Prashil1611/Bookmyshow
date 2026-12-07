@@ -25,4 +25,14 @@ public interface HoldClaimRepository extends JpaRepository<HoldClaim, Long> {
 
     List<HoldClaim> findBySeatIdIn(Collection<Long> seatIds);
 
+    // set deadline to null for all held seats
+    @Modifying
+    @Query(value = "UPDATE bms_claim SET deadline = NULL WHERE seat_id = :seatId AND ref = :ref AND deadline > UNIX_TIMESTAMP(NOW(3))*1000",
+    nativeQuery = true)
+    int confirmActiveClaim(@Param("seatId") long seatId, @Param("ref") String ref);
+
+    Optional<HoldClaim> findByRef(String ref);
+
+    void deleteBySeatIdAndRef(long seatId, String ref);
+
 }

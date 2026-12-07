@@ -53,4 +53,12 @@ public class HoldBooking {
         this.createdAt = now;
     }
 
+    public void markConfirmed(){
+        state = "CONFIRMED";
+    }
+
+    public void markCancelled(){
+        state = "CANCELLED";
+    }
+
 }

@@ -5,11 +5,16 @@ import com.acciojobs.bookmyshow.exception.BmsConflict;
 import com.acciojobs.bookmyshow.exception.BmsMissing;
 import com.acciojobs.bookmyshow.model.HoldTypes;
 import com.acciojobs.bookmyshow.repository.*;
+import org.springframework.http.HttpStatus;
 import org.springframework.transaction.annotation.Transactional;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
+import org.springframework.web.server.ResponseStatusException;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.TreeSet;
 import java.util.UUID;
 
 
@@ -31,31 +36,185 @@ public class SeatHoldService {
             throw new BmsMissing("Customer not found");
         }
 
-        long seatId = input.showSeatId();
-        BmsShowSeat seat = seats.findForUpdate(showId, seatId)
-                .orElseThrow(() -> new BmsMissing("Show seat not found"));
+        // unique and sorted seats to avoid database level deadlocks
+        TreeSet<Long> sortedIds = new TreeSet<>(input.showSeatIds());
+
+        if(sortedIds.size() != input.showSeatIds().size()){
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Choose unique seats !");
+        }
+
+        List<HoldTypes.SeatPrice> selected = new ArrayList<>();
+        int total = 0;
+
+        for (long seatId : sortedIds){
+            BmsShowSeat seat = seats.findForUpdate(showId, seatId)
+                    .orElseThrow(() -> new BmsMissing("Show seat not found"));
+            int price = seat.getPriceRupees();
+            selected.add(new HoldTypes.SeatPrice(seatId, price));
+            total += price;
+        }
 
         // cheak for future shows for given show id
         if(bookings.countFutureShows(showId) == 0){
             throw new BmsConflict("This show has started");
         }
-
+//
         long now = bookings.currentTimeMillis();
-        claims.deleteExpired(seatId, now);
-
-        if(claims.findForUpdate(seatId).isPresent()){
-            throw new BmsConflict("Seat is already held or booked");
-        }
-
-        int price = seat.getPriceRupees();
         long expiresAt = now + 300_000L;
         String ref = UUID.randomUUID().toString();
 
         bookings.saveAndFlush(new HoldBooking(ref, input.customerId(), showId, "HELD", expiresAt, now));
-        lines.save(new HoldLine(new HoldLineId(ref, seatId), price));
-        claims.save(new HoldClaim(seatId, ref, expiresAt));
 
-        return new HoldTypes.View(ref, showId, seatId, price, expiresAt);
+        for (HoldTypes.SeatPrice seat: selected){
 
+            long seatId = seat.showSeatId();
+
+            // delete expired claim for given update
+            claims.deleteExpired(seatId, now);
+
+            if(claims.findForUpdate(seatId).isPresent()){
+                throw new BmsConflict("Seat is already held or booked");
+            }
+
+            lines.save(new HoldLine(new HoldLineId(ref, seatId), seat.priceRupees()));
+            claims.save(new HoldClaim(seatId, ref, expiresAt));
+
+        }
+
+        return new HoldTypes.View(ref, showId, selected, total, expiresAt);
+
+    }
+
+//    public HoldTypes.BookingActionView confirm(String ref, long customerId){
+//
+//        // ref belong to customer id
+//        if(!bookings.existsByRefAndCustomerId(ref, customerId)){
+//            throw new BmsMissing("Booking not exits for given customer");
+//        }
+//
+//        // claim should be present before confirmation
+//        HoldClaim claim = claims.findByRef(ref)
+//                .orElseThrow(() -> new BmsConflict("The claim should be active before booking"));
+//
+//        long seatId = claim.getSeatId();
+//        long showId = claim.getShowSeat().getShow().getId();
+//
+//        // needed to lock the row in show seat for our selected seat
+//        seats.findForUpdate(showId, seatId)
+//                .orElseThrow(() -> new BmsMissing("Booking not found"));
+//
+//        HoldBooking booking = bookings.findByRef(ref)
+//                .orElseThrow(() -> new BmsMissing("Booking not found"));
+//
+//        // confirmed
+//        // held --> expiry > now --> booked
+//        // held --> expiry < now --> cannot be booked
+//        // show --> not in future --> cannot be booked
+//
+//        if("CONFIRMED".equals(booking.getState())){
+//            return new HoldTypes.BookingActionView(ref, seatId, "CONFIRMED");
+//        }
+//        if(!"HELD".equals(booking.getState())){
+//            throw new BmsConflict("This booking cannot be confirmed");
+//        }
+//        if(bookings.countFutureShows(showId) == 0 ||
+//            claims.confirmActiveClaim(seatId, ref) == 0){
+//            throw new BmsConflict("This booking cannot be done. Show already started or hold is inactive");
+//        }
+//
+//        booking.markConfirmed();
+//        return new HoldTypes.BookingActionView(ref, seatId, "CONFIRMED");
+//
+//    }
+
+    public HoldTypes.CancellationView cancle(String ref, long customerId){
+
+        // ref belong to given customer id
+        if(!bookings.existsByRefAndCustomerId(ref, customerId)){
+            throw new BmsMissing("Booking does not exits for given customer");
+        }
+
+        // claim should be present before confirmation
+        HoldClaim claim = claims.findByRef(ref)
+                .orElseThrow(() -> new BmsConflict("The claim should be active before booking"));
+
+        long seatId = claim.getSeatId();
+        long showId = claim.getShowSeat().getShow().getId();
+
+        // needed to lock the row in show seat for our selected seat
+        seats.findForUpdate(showId, seatId)
+                .orElseThrow(() -> new BmsMissing("Booking not found"));
+
+        HoldBooking booking = bookings.findByRef(ref)
+                .orElseThrow(() -> new BmsMissing("Booking not found"));
+
+        if("CANCELLED".equals(booking.getState())){
+            return new HoldTypes.CancellationView(ref, "CANCELLED");
+        }
+        if(!"HELD".equals(booking.getState()) && "CONFIRMED".equals(booking.getState())){
+            throw new BmsConflict("This booking cannot be cancelled");
+        }
+        if(bookings.countFutureShows(showId) == 0){
+            throw new BmsConflict("This show already started");
+        }
+
+        claims.deleteBySeatIdAndRef(seatId, ref);
+        booking.markCancelled();
+
+        return new HoldTypes.CancellationView(ref, "CANCELLED");
+
+    }
+
+    public List<HoldTypes.BookingListItem> listBookings(long customerId){
+
+        long now = bookings.currentTimeMillis();
+
+        List<HoldTypes.BookingListItem> result = new ArrayList<>();
+
+        for (HoldBooking booking :bookings.findByCustomerIdOrderByCreatedAtDesc(customerId)){
+            result.add(new HoldTypes.BookingListItem(
+                    booking.getRef(),
+                    booking.getShowId(),
+                    bookingState(booking, now),
+                    booking.getCreatedAt()
+            ));
+        }
+
+        return result;
+    }
+
+    public HoldTypes.BookingView details(String ref, long customerId){
+
+        // set booking details and validate booking
+        HoldBooking booking = bookings.findByRefAndCustomerId(ref, customerId)
+                .orElseThrow(() -> new BmsMissing("Booking not found"));
+
+        // booking state using helper method
+        String state = bookingState(booking, bookings.currentTimeMillis());
+
+        List<HoldTypes.BookingSeatView> seatViews = new ArrayList<>();
+        long total = 0;
+
+        for (HoldLine line : lines.findByIdRefAndBookingCustomerIdOrderByIdSeatIdAsc(ref, customerId)){
+            seatViews.add(new HoldTypes.BookingSeatView(
+                    line.getShowSeat().getId(),
+                    line.getShowSeat().getPhysicalSeat().getLabel(),
+                    line.getPrice()
+            ));
+
+            total += line.getPrice();
+        }
+
+        return new HoldTypes.BookingView(
+                ref, booking.getShowId(), state, booking.getExpiresAt(), seatViews, total
+        );
+
+    }
+
+    private String bookingState(HoldBooking booking, long now){
+        if("HELD".equals(booking.getState()) && booking.getExpiresAt() <= now){
+            return "EXPIRED";
+        }
+        return booking.getState();
     }
 }
